@@ -1,0 +1,17 @@
+version: v2
+managed:
+  enabled: true
+  override:
+    - file_option: go_package_prefix
+      value: github.com/phantomsk/video-ingestion-pipeline/gen
+plugins:
+  # Code generators are pinned in go.mod as tools, so `go tool` runs the
+  # exact versions this module records.
+  - local: ["go", "tool", "protoc-gen-go"]
+    out: gen
+    opt: paths=source_relative
+  - local: ["go", "tool", "protoc-gen-go-grpc"]
+    out: gen
+    opt: paths=source_relative
+inputs:
+  - directory: proto

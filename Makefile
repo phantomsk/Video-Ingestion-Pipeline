@@ -50,6 +50,11 @@ fmt: ## Format code (gofmt + goimports)
 vet: ## Run go vet, including tagged files
 	go vet -tags integration,chaos,failpoint ./...
 
+.PHONY: proto
+proto: ## Lint protobuf files and regenerate Go code into gen/
+	buf lint
+	buf generate
+
 .PHONY: tidy
 tidy: ## Tidy go.mod and go.sum
 	go mod tidy

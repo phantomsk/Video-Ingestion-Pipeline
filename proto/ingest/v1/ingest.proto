@@ -1,0 +1,53 @@
+syntax = "proto3";
+
+package ingest.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// Ingest accepts video segments from edge agents.
+//
+// Delivery is at-least-once: an agent retries until it gets OK, and the
+// gateway makes every retry harmless. A segment is identified by
+// (camera_id, seq); its sha256 tells a true retry (same bytes) apart from a
+// key collision (different bytes).
+//
+// Status codes and what the agent does with them:
+//
+//   OK                  Committed, new or duplicate. Delete the local copy.
+//   RESOURCE_EXHAUSTED  Overloaded or rate limited. Retry after the
+//                       google.rpc.RetryInfo delay, plus jitter.
+//   UNAVAILABLE,        Gateway or its storage is down. Retry with
+//   DEADLINE_EXCEEDED   exponential backoff and full jitter.
+//   ALREADY_EXISTS      Same (camera_id, seq) is stored with a different
+//                       checksum. Never retry: quarantine and alert.
+//   INVALID_ARGUMENT    The request is malformed (an agent bug). Quarantine.
+service IngestService {
+  // Upload stores one whole segment. It returns only after the segment is in
+  // object storage and its index row is committed.
+  rpc Upload(UploadRequest) returns (UploadResponse);
+}
+
+message UploadRequest {
+  // Lowercase letters, digits, '-' and '_', 1 to 64 characters.
+  string tenant_id = 1;
+  // Same format as tenant_id. Unique across all tenants.
+  string camera_id = 2;
+  // Per-camera sequence number. Never reused by a camera; gaps are allowed.
+  uint64 seq = 3;
+  // When the segment started, by the camera's clock. Used for display and
+  // for the object key's time prefix, never for ordering.
+  google.protobuf.Timestamp start_time = 4;
+  uint32 duration_ms = 5;
+  // SHA-256 of data, 32 bytes.
+  bytes sha256 = 6;
+  // The whole MPEG-TS segment. At most 8 MiB.
+  bytes data = 7;
+}
+
+message UploadResponse {
+  // True when this exact segment (same checksum) was already stored, so this
+  // call changed nothing.
+  bool duplicate = 1;
+  // Where the segment is stored in the bucket.
+  string object_key = 2;
+}
