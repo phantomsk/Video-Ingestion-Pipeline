@@ -1,0 +1,21 @@
+# Build output
+/bin/
+*.test
+*.out
+coverage.*
+
+# Generated test media (scripts/gen-testvideo.sh is the source of truth)
+/testdata/*.ts
+/testdata/segments/
+
+# Local runtime data (agent queues, compose volumes)
+/.data/
+
+# Tool output written by local Claude Code plugins
+/receipts/
+/review-receipts/
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/
