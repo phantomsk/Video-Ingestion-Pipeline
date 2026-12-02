@@ -27,7 +27,7 @@ Each item is also tagged by who can finish it:
 | ffmpeg | Missing | `brew install ffmpeg` (used to generate test video; containers bring their own) |
 | buf (protobuf codegen) | Missing | `brew install bufbuild/buf/buf` |
 | Python | 3.14 on the host | No action: the detection worker runs in a `python:3.12-slim` container, where ONNX Runtime wheels are reliable |
-| Hardware | Apple M4 Pro, 14 cores, 24 GB | Enough for 3 gateways + data tier + 300+ synthetic cameras. All images must be arm64 (MinIO, Postgres, etcd, NATS, Toxiproxy, MediaMTX all are) |
+| Hardware | Apple M4 Pro, 14 cores, 24 GB | Enough for 3 gateways + data tier + 300+ synthetic cameras. All images must be arm64 (SeaweedFS, Postgres, etcd, NATS, Toxiproxy, MediaMTX all are) |
 
 Also: `receipts/` and `review-receipts/` are untracked tool output in the repo root. Batch 0 adds them to `.gitignore`.
 
@@ -94,7 +94,7 @@ Settled now so every batch knows where its code goes.
 │   │   ├── reconciler/
 │   │   └── outbox/                relay
 │   ├── membership/                etcd leases + rendezvous hashing
-│   ├── objstore/                  minio-go wrapper, key layout
+│   ├── objstore/                  S3 client (aws-sdk-go-v2), key layout
 │   ├── db/                        pgx pool, queries
 │   ├── failpoint/
 │   └── metrics/
@@ -176,7 +176,7 @@ How the agent treats each result. This table is the retry policy, and the chaos 
 - [code] `internal/agent/source`: `Source` interface (`Next(ctx) (Segment, error)`) and the synthetic implementation, which pre-cuts the test video once and replays segments on a 4 s ticker
 - [code] Agent with no buffer yet: source → upload → log
 - [code] `internal/metrics`: upload latency histogram, bytes, results by status code, on `/metrics` for both binaries
-- [code] `deploy/compose.yaml`: MinIO, Postgres, Prometheus, Grafana, one gateway, one agent
+- [code] `deploy/compose.yaml`: SeaweedFS, Postgres, Prometheus, Grafana, one gateway, one agent
 - [code] Integration test (testcontainers): upload, upload again (duplicate), upload a different checksum for the same key (`ALREADY_EXISTS`)
 
 **Done when:** `make up && make fleet N=10` runs for 10 minutes, `make itest` passes, and a downloaded segment plays in a video player ([you] judge playback once).
@@ -189,7 +189,7 @@ How the agent treats each result. This table is the retry policy, and the chaos 
 - [code] `internal/agent/queue`: write to `tmp/`, fsync, rename into `queue/{seq:010}.ts` with a sidecar `.meta`; list in order; delete on ack; size cap with drop-oldest that records the dropped range
 - [code] `internal/agent/ledger`: append `(camera, seq, sha256, status)` lines, fsynced; statuses `recorded`, `dropped_policy`, `quarantined`
 - [code] `internal/agent/uploader`: the retry table above; full-jitter backoff with a cap; one uploader goroutine per camera
-- [code] `cmd/verifier`: reads ledgers and compares them with Postgres rows and MinIO objects. Reports `lost`, `duplicate_rows`, `orphan_objects`, `checksum_mismatch`, `policy_dropped`. Non-zero exit on any unexplained loss. JSON output for the chaos harness
+- [code] `cmd/verifier`: reads ledgers and compares them with Postgres rows and SeaweedFS objects. Reports `lost`, `duplicate_rows`, `orphan_objects`, `checksum_mismatch`, `policy_dropped`. Non-zero exit on any unexplained loss. JSON output for the chaos harness
 - [code] Unit tests: queue order across restarts; seqstore never reuses a number under simulated crashes (kill between every step); backoff bounds
 - [code] Crash test: start an agent, `kill -9` it at random points 50 times, restart each time, run the verifier
 
@@ -225,8 +225,8 @@ How the agent treats each result. This table is the retry policy, and the chaos 
 
 - [code] `internal/gateway/admission`: a semaphore on in-flight uploads; when full, `RESOURCE_EXHAUSTED` with a `RetryInfo` delay that grows with how full it is
 - [code] Per-camera `rate.Limiter` (`golang.org/x/time/rate`); per-tenant limiter at `tenant_limit / live_nodes` (live nodes is 1 until B6)
-- [code] Gateway health: if the Postgres or MinIO call fails, return `UNAVAILABLE`, never `OK`
-- [code] Scenarios: burst (every camera releases a 5-minute backlog at once), Postgres stopped 2 minutes, MinIO stopped 2 minutes, one noisy tenant at 10x its rate
+- [code] Gateway health: if the Postgres or SeaweedFS call fails, return `UNAVAILABLE`, never `OK`
+- [code] Scenarios: burst (every camera releases a 5-minute backlog at once), Postgres stopped 2 minutes, SeaweedFS stopped 2 minutes, one noisy tenant at 10x its rate
 - [code] First benchmark script: ramp synthetic cameras until p99 upload latency exceeds 1 s; record the knee
 
 **Done when:** all four scenarios pass the verifier, and the noisy-tenant scenario shows the other tenants' p99 unchanged.
@@ -270,7 +270,7 @@ How the agent treats each result. This table is the retry policy, and the chaos 
 
 **Depends on:** B8 · **Estimate:** 6 h
 
-- [code] `worker/`: Python 3.12 container, NATS pull consumer (`AckWait` 30 s, `MaxDeliver` 5, dead-letter subject), fetch segment from MinIO, decode one frame with PyAV, run YOLOv8n ONNX, insert detections `ON CONFLICT DO NOTHING`
+- [code] `worker/`: Python 3.12 container, NATS pull consumer (`AckWait` 30 s, `MaxDeliver` 5, dead-letter subject), fetch segment from SeaweedFS, decode one frame with PyAV, run YOLOv8n ONNX, insert detections `ON CONFLICT DO NOTHING`
 - [code] `migrations/0003_detections.sql`
 - [code] Query endpoint on the gateway: `GET /v1/segments?camera=12&label=person&since=1h`
 - [code] Scenarios: kill a worker mid-inference (redelivered, no duplicate detections); run 2 workers and confirm both take work
@@ -300,7 +300,7 @@ Listed in PLAN.md as stretch goals or scope cuts; not planned here:
 
 - Fleet control plane and OTA updates
 - Live-first upload lane
-- Distributed MinIO and a Postgres replica
+- Multi-node SeaweedFS and a Postgres replica
 - Semantic search
 - Kubernetes deployment
 - Raspberry Pi demo (it needs hardware; the RTSP source from B3 would work on it unchanged)
@@ -313,5 +313,5 @@ Listed in PLAN.md as stretch goals or scope cuts; not planned here:
 | Docker Desktop memory runs out at 300 cameras with 3 gateways | B4 to B7 | Set 12 GB+; the synthetic fleet runs as one process; drop to 200 cameras if needed and say so |
 | macOS `fsync` is slow (Go uses `F_FULLFSYNC` on darwin) | B2 tests on the host | Run fleet agents in Linux containers; host tests use small counts |
 | Chaos tests are flaky because of timing | B4 onward | Assert on the verifier's final counts after queues drain, never on intermediate timing; retry setup, never assertions |
-| Benchmarks reflect the laptop, not the design | B5, B10 | Publish hardware specs with every number; report where the bottleneck was (gateway CPU, MinIO disk, Postgres) |
+| Benchmarks reflect the laptop, not the design | B5, B10 | Publish hardware specs with every number; report where the bottleneck was (gateway CPU, SeaweedFS disk, Postgres) |
 | Scope creep in B6 (membership edge cases) | Weeks 5 to 6 | The fallback in PLAN.md: static members from config, keeping rendezvous hashing and `NOT_OWNER` |

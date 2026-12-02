@@ -17,7 +17,7 @@ What it shows a recruiter at Verkada or a physical AI company:
 
 Every design choice below serves one sentence:
 
-> **Every segment a camera records is stored exactly once in MinIO and indexed exactly once in Postgres, even when networks drop, nodes crash, or processes pause.**
+> **Every segment a camera records is stored exactly once in SeaweedFS and indexed exactly once in Postgres, even when networks drop, nodes crash, or processes pause.**
 
 The mechanism is **at-least-once delivery plus idempotent writes**, which together give effectively-once results. Say it that way in interviews; claiming "exactly-once delivery" invites a well-deserved pushback.
 
@@ -38,7 +38,7 @@ flowchart LR
     subgraph cloud["Cloud"]
         gw["Gateway x3 (Go)<br/>rendezvous-hashed owners<br/>idempotent writes"]
         etcd["etcd<br/>membership leases"]
-        minio["MinIO<br/>video segments"]
+        s3["SeaweedFS (S3 API)<br/>video segments"]
         pg["PostgreSQL<br/>segments, outbox,<br/>detections"]
         relay["Outbox relay<br/>(in each gateway)"]
         nats["NATS JetStream<br/>segment-stored events"]
@@ -47,7 +47,7 @@ flowchart LR
     cam --> agent
     agent -- "gRPC Upload (unary)" --> gw
     gw <-- "lease + watch" --> etcd
-    gw -- "1. PUT object" --> minio
+    gw -- "1. PUT object" --> s3
     gw -- "2. INSERT segment + outbox row (one txn)" --> pg
     pg --> relay
     relay -- "publish, Msg-Id = camera:seq" --> nats
@@ -76,7 +76,7 @@ These are the changes from revision 1 and the reasoning behind each. They also m
 | 4 | SHA-256 per segment, stored in the row and in the object key | Not specified | It tells a true retry apart from a key collision. Same key with a different checksum means a bug, so log it, alert on it, and never overwrite. |
 | 5 | Deterministic, content-addressed object key: `{tenant}/{camera}/{yyyy}/{mm}/{dd}/{hh}/{seq:010}-{sha256[:12]}.ts` | Object key not specified | Retries write the same key, so there are no orphan copies. Time-based prefixes let the reconciler scan only recent hours instead of listing the whole bucket. |
 | 6 | Reconciler **adopts** orphans instead of deleting them, after a grace period | Reconciler "cleans up" orphans | An object without a row is complete, checksummed footage, usually from a gateway that crashed between PUT and INSERT. Store the metadata as object user-metadata so the reconciler can insert the missing row. Only act on objects older than 10 minutes, or it races with in-flight uploads. Delete only checksum conflicts. |
-| 7 | Transactional outbox for NATS events | Gateway publishes to NATS directly | A direct publish is a dual write: the row commits, the publish fails, and detection never runs. Publishing before the ack instead would make ingestion go down whenever NATS does. The outbox keeps ingestion dependent only on MinIO and Postgres. Relays in every gateway claim rows with `FOR UPDATE SKIP LOCKED`, so no leader election is needed. JetStream `Nats-Msg-Id` dedup plus idempotent detection inserts make republishing safe. |
+| 7 | Transactional outbox for NATS events | Gateway publishes to NATS directly | A direct publish is a dual write: the row commits, the publish fails, and detection never runs. Publishing before the ack instead would make ingestion go down whenever NATS does. The outbox keeps ingestion dependent only on SeaweedFS and Postgres. Relays in every gateway claim rows with `FOR UPDATE SKIP LOCKED`, so no leader election is needed. JetStream `Nats-Msg-Id` dedup plus idempotent detection inserts make republishing safe. |
 | 8 | Membership via etcd leases (TTL about 5 s) and watches | "Heartbeats (or etcd)" | Hand-rolled heartbeat membership is a project of its own, and getting it wrong hides real bugs. etcd leases are the standard tool (Kubernetes uses them). Failover time is roughly lease TTL plus the agent's refresh delay, which you can tune and measure. |
 | 9 | Rendezvous (HRW) hashing instead of a consistent-hash ring | Consistent hashing | With 3 nodes, a ring without virtual nodes balances badly. HRW is about 15 lines, balances well at small N, and moves only the dead node's cameras when membership changes. Mention the ring and when it wins (large N, needs O(log N) lookup) in the design doc. |
 | 10 | Owner routing: the agent computes the owner from a member list; a non-owner replies `NOT_OWNER` with the current list | Not specified | Agents are at the edge and should never talk to etcd. Any gateway can return membership. During churn the agent may bounce once or twice, which backoff bounds, and correctness is unaffected (see "core guarantee"). |
@@ -86,7 +86,8 @@ These are the changes from revision 1 and the reasoning behind each. They also m
 | 14 | Packet loss via `tc netem` (Pumba or `cap_add: NET_ADMIN`); Toxiproxy for latency, bandwidth, and full cuts | Toxiproxy for 10% packet loss | Toxiproxy works at the TCP level and cannot drop packets. netem can, and it works inside Docker Desktop's Linux VM. |
 | 15 | MPEG-TS segments with `-c copy`, keyframe every 2 s on the source | 4 s segments, codec unspecified | ffmpeg can only cut on keyframes. Without a fixed GOP, "4 s" segments come out 3 to 8 s long. `-c copy` avoids re-encoding (near-zero CPU), and `.ts` files play on their own without an init segment. |
 | 16 | Measure from week 2, not week 8 | Benchmarks and dashboards in the last week | Every phase's "done when" needs numbers. Prometheus metrics and the verifier come first so later phases are measured as you build them. |
-| 17 | Add stateful-tier and pause chaos tests | Only network and gateway failures | Postgres and MinIO are single nodes; an interviewer will notice. Show the system degrading correctly: gateways stop acking, agents buffer, nothing is lost. `docker pause` simulates a GC pause or zombie node whose lease expired. |
+| 17 | Add stateful-tier and pause chaos tests | Only network and gateway failures | Postgres and SeaweedFS are single nodes; an interviewer will notice. Show the system degrading correctly: gateways stop acking, agents buffer, nothing is lost. `docker pause` simulates a GC pause or zombie node whose lease expired. |
+| 18 | SeaweedFS for object storage, accessed through `aws-sdk-go-v2` | MinIO with `minio-go` | The MinIO server repository was archived in 2026, its last release was October 2025, and its Docker Hub image is gone. SeaweedFS is maintained, Apache-2.0, and written in Go, and its S3 API covers everything this project needs (PUT with user metadata, HEAD, GET, ListObjectsV2 by prefix). Using the AWS SDK instead of a store-specific client means the gateway talks plain S3, so switching to AWS S3 is a config change. |
 
 ## Tech stack
 
@@ -98,14 +99,14 @@ Everything is free and runs on one laptop with Docker Compose.
 | Camera (real) | ffmpeg `-stream_loop -1 -re -c copy` into MediaMTX, about 3 to 10 cameras | Behaves like a real IP camera; proves the RTSP path works |
 | Camera (fleet) | Synthetic source in the agent: replays pre-cut `.ts` segments every 4 s | Scales to 500+ cameras on a laptop without measuring ffmpeg |
 | Edge to gateway | gRPC, unary `Upload` per segment, plus `Heartbeat` and `GetMembers` | Per-call deadlines and status codes; simple retry semantics |
-| Object storage | MinIO (`minio-go`) | S3-compatible, so the code ports to AWS unchanged |
+| Object storage | SeaweedFS (S3 gateway), accessed with `aws-sdk-go-v2` | Maintained, Apache-2.0, written in Go; the gateway uses the real AWS S3 client, so the code ports to AWS unchanged |
 | Metadata | PostgreSQL (`pgx`) | Unique constraints enforce dedup; also hosts the outbox |
 | Membership | etcd (`clientv3`) | Leases and watches for gateway liveness |
 | Event bus | NATS JetStream | Durable stream, per-message dedup, pull consumers for competing workers |
 | Detection | Python worker, YOLOv8n via ONNX Runtime, one sampled frame per segment | A real model at the end; Python avoids cgo pain in Go |
 | Observability | Prometheus and Grafana | Upload latency histograms, buffer depth, rejections, outbox lag, consumer lag |
 | Chaos | Toxiproxy, Pumba / `tc netem`, `docker kill` / `pause`, Go failpoints | Network faults, packet loss, crashes, and crashes at exact code points |
-| Tests | Go unit tests plus `testcontainers-go` integration tests | Real Postgres, MinIO, and etcd in tests, not mocks |
+| Tests | Go unit tests plus `testcontainers-go` integration tests | Real Postgres, SeaweedFS, and etcd in tests, not mocks |
 
 ### Schema sketch
 
@@ -148,8 +149,8 @@ Order by `seq`, never by camera timestamps: camera clocks drift.
 Eight weeks, each phase ending in something that runs and is measured. Phases 1 to 4 are the core; 5 and 6 make it stand out.
 
 1. **Week 1: walking skeleton**
-    - Docker Compose with MinIO, Postgres, Prometheus, Grafana
-    - Protobuf definitions; gateway with unary `Upload` → MinIO PUT → Postgres insert
+    - Docker Compose with SeaweedFS, Postgres, Prometheus, Grafana
+    - Protobuf definitions; gateway with unary `Upload` → SeaweedFS PUT → Postgres insert
     - Agent with the `Source` interface and the synthetic source; uploads directly, no buffer yet
     - Prometheus metrics on both sides from day one (upload latency histogram, bytes, errors)
     - Done when: 10 synthetic cameras upload for 10 minutes and you can list and play back a segment
@@ -158,7 +159,7 @@ Eight weeks, each phase ending in something that runs and is measured. Phases 1 
     - Persisted `next_seq` (decision 3), SHA-256, deterministic object keys, `ON CONFLICT DO NOTHING`
     - Uploader goroutine: FIFO drain, exponential backoff with full jitter, delete only on ack
     - Agent appends every recorded `(camera, seq, sha256)` to a durable local log for the verifier
-    - **Verifier**: compares each agent's log with Postgres and MinIO; reports lost, duplicate, and conflicting segments. Everything after this week is judged by it
+    - **Verifier**: compares each agent's log with Postgres and SeaweedFS; reports lost, duplicate, and conflicting segments. Everything after this week is judged by it
     - Real RTSP source: MediaMTX plus 3 ffmpeg cameras, segmented with `-f segment -segment_time 4 -c copy`
     - Done when: `kill -9` on an agent mid-upload, then restart, gives zero lost, zero duplicates, and no reused sequence numbers
 3. **Week 3: bad networks and a fleet**
@@ -170,7 +171,7 @@ Eight weeks, each phase ending in something that runs and is measured. Phases 1 
 4. **Week 4: backpressure and a stateful-tier outage**
     - Gateway concurrency limit, `RESOURCE_EXHAUSTED` with retry-after; agents honor it
     - Per-camera token bucket plus the approximate per-tenant limit (decision 12)
-    - Chaos: stop Postgres, then MinIO, for 2 minutes each. Gateways must return `UNAVAILABLE` and never ack
+    - Chaos: stop Postgres, then SeaweedFS, for 2 minutes each. Gateways must return `UNAVAILABLE` and never ack
     - First benchmark pass: streams per gateway before p99 upload latency exceeds 1 s
     - Done when: an all-cameras burst causes no crash, buffers drain afterward, and a Postgres outage loses nothing
 5. **Weeks 5 to 6: three gateways, leases, and failover**
@@ -205,7 +206,7 @@ Every scenario checks the same invariant with the verifier: zero lost (except po
 | Gateway crash | `docker kill` one of 3 gateways under load | Cameras move to new owners; failover time |
 | Zombie gateway | `docker pause` a gateway past its lease, then unpause | Lease lost, it stops acting as owner; zero duplicates |
 | Crash between PUT and INSERT | Failpoint `after_put` | Orphan adopted within one reconciler sweep |
-| Postgres or MinIO outage | `docker stop` for 2 minutes | No false acks; agents buffer; zero lost after recovery |
+| Postgres or SeaweedFS outage | `docker stop` for 2 minutes | No false acks; agents buffer; zero lost after recovery |
 | NATS outage | `docker stop` NATS for 2 minutes | Ingest latency unchanged; outbox drains after recovery |
 | Burst load | Every camera uploads its backlog at once | No crash; rejections retried; buffers drain |
 | Edge disk fills | Small buffer volume plus a long cut | Oldest dropped by policy, counted, and reported |
@@ -223,7 +224,7 @@ The synthetic fleet produces segments on a fixed timer whether or not uploads ke
 
 Templates only: every [X] must be replaced with a number you actually measured before it goes on the resume.
 
-- Built a distributed video ingestion pipeline in Go with gRPC, MinIO, and PostgreSQL, sustaining [X] concurrent camera streams across 3 gateway nodes at [X] ms p99 upload latency
+- Built a distributed video ingestion pipeline in Go with gRPC, SeaweedFS, and PostgreSQL, sustaining [X] concurrent camera streams across 3 gateway nodes at [X] ms p99 upload latency
 - Designed durable edge buffering with idempotent, checksum-verified uploads, achieving zero lost or duplicated segments across [X] chaos scenarios including network partitions, packet loss, node crashes, and database outages
 - Implemented lease-based gateway membership on etcd with rendezvous-hash camera ownership, reassigning cameras within [X] seconds of a node failure
 - Decoupled ML inference from ingestion with a transactional outbox and NATS JetStream, making footage searchable by detected object within [X] seconds of capture
@@ -236,7 +237,7 @@ Stretch goals, in order of recruiting value:
 
 - Device fleet control plane: remote config and staged OTA updates for the agents
 - Live-first upload lane: after an outage, upload the newest segment first and drain the backlog at a capped rate; measure the tradeoff against FIFO
-- MinIO in distributed mode (4 nodes, erasure coding) and a Postgres replica, then rerun the stateful-tier chaos tests
+- SeaweedFS with separate master, filer, and 3 volume servers (replication `001`) plus a Postgres replica, then rerun the stateful-tier chaos tests
 - Semantic search: embed detection crops and query footage in plain English
 - Run the edge agent on a Raspberry Pi with a USB webcam for a physical demo
 
