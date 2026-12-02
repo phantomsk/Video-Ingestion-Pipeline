@@ -1,0 +1,41 @@
+version: "2"
+
+run:
+  timeout: 5m
+  # Lint code behind every build tag the project uses, so tagged files
+  # (integration tests, chaos scenarios, failpoints) don't rot unnoticed.
+  build-tags:
+    - integration
+    - chaos
+    - failpoint
+
+linters:
+  # The standard set: errcheck, govet, ineffassign, staticcheck, unused.
+  default: standard
+  enable:
+    - bodyclose     # unclosed HTTP response bodies
+    - errorlint     # errors compared with == instead of errors.Is/As
+    - misspell
+    - noctx         # network calls made without a context
+    - nolintlint    # //nolint directives must be specific and explained
+    - unconvert
+    - unparam
+  settings:
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+  exclusions:
+    paths:
+      - gen/        # generated protobuf code
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/phantomsk/video-ingestion-pipeline
+  exclusions:
+    paths:
+      - gen/
