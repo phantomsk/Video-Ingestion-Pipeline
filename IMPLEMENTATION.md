@@ -78,6 +78,7 @@ Settled now so every batch knows where its code goes.
 ├── cmd/
 │   ├── agent/                     one process can run N cameras (--cameras N)
 │   ├── gateway/
+│   ├── segctl/                    list and download stored segments (dev tool)
 │   └── verifier/
 ├── internal/
 │   ├── agent/
@@ -97,7 +98,8 @@ Settled now so every batch knows where its code goes.
 │   ├── objstore/                  S3 client (aws-sdk-go-v2), key layout
 │   ├── db/                        pgx pool, queries
 │   ├── failpoint/
-│   └── metrics/
+│   ├── metrics/
+│   └── segment/                   segment metadata and ID rules, shared by all of the above
 ├── migrations/                    numbered .sql files (embedded with go:embed)
 ├── worker/                        Python detection worker + Dockerfile
 ├── chaos/                         scenario tests, build tag `chaos`
@@ -105,7 +107,7 @@ Settled now so every batch knows where its code goes.
 │   ├── compose.yaml
 │   ├── prometheus/
 │   └── grafana/
-├── scripts/gen-testvideo.sh
+├── scripts/                       gen-testvideo.sh, cut-segments.sh
 └── docs/                          design doc, benchmark results
 ```
 
@@ -113,22 +115,24 @@ Choices baked in here:
 
 - **The fleet is goroutines, not containers.** `agent --cameras 300` runs 300 independent camera loops in one process, each with its own queue directory and sequence file. Single-agent crash tests run separate `--cameras 1` processes.
 - **Generated protobuf code is committed**, so cloning and building needs only Go.
-- **Test video is a generated test pattern** (`ffmpeg -f lavfi -i testsrc2` with a burned-in timestamp), not a downloaded clip: no licensing questions, and the timestamp makes playback checks easy.
+- **Test video is a generated test pattern** (`ffmpeg -f lavfi -i testsrc` with its built-in seconds counter, plus light noise so it encodes at a realistic 1.5 Mbps), not a downloaded clip: no licensing questions, and the counter makes playback checks easy.
 
 ## The API contract (pinned in B1, used by every batch after)
 
+`Upload` shipped in B1 as `ingest.v1.IngestService` (buf's lint rules want the `Service` suffix). `Heartbeat` and `GetMembers` are added in B6, when there is something behind them; adding RPCs is backward compatible.
+
 ```protobuf
-service Ingest {
+service IngestService {
   rpc Upload(UploadRequest) returns (UploadResponse);
-  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
-  rpc GetMembers(GetMembersRequest) returns (GetMembersResponse);
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);   // B6
+  rpc GetMembers(GetMembersRequest) returns (GetMembersResponse); // B6
 }
 
 message UploadRequest {
   string tenant_id = 1;
   string camera_id = 2;
   uint64 seq = 3;
-  google.protobuf.Timestamp start_ts = 4;
+  google.protobuf.Timestamp start_time = 4;
   uint32 duration_ms = 5;
   bytes sha256 = 6;
   bytes data = 7;            // whole segment, max 8 MB
@@ -180,6 +184,15 @@ How the agent treats each result. This table is the retry policy, and the chaos 
 - [code] Integration test (testcontainers): upload, upload again (duplicate), upload a different checksum for the same key (`ALREADY_EXISTS`)
 
 **Done when:** `make up && make fleet N=10` runs for 10 minutes, `make itest` passes, and a downloaded segment plays in a video player ([you] judge playback once).
+
+**As built**, beyond the list above:
+
+- The write path looks up `(camera, seq)` before writing, so a retry after a lost ack costs one indexed SELECT instead of re-uploading the segment. `PUT` then `INSERT ... ON CONFLICT` remains the safety net for racing uploads.
+- The gateway proves the bucket accepts writes at startup (writes and deletes `.probe/ready`). SeaweedFS creates a bucket's volumes on its first write, which took up to 9 s; without the probe the first real upload pays that cost.
+- Migrations take a Postgres advisory lock, so B6's three gateways can start at once.
+- `gateway healthcheck` subcommand for compose, since the distroless image has no shell.
+- `cmd/segctl` lists and downloads segments, verifying each download against the indexed SHA-256.
+- **Temporary until B2:** each camera's first sequence number is the start time in milliseconds, so a restarted agent never reuses numbers. B2 replaces this with the persisted counter.
 
 ## B2: Durable edge and the verifier
 
