@@ -1,0 +1,11 @@
+{
+  "identities": [
+    {
+      "name": "vip",
+      "credentials": [
+        { "accessKey": "vip-access-key", "secretKey": "vip-secret-key-local-only" }
+      ],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    }
+  ]
+}

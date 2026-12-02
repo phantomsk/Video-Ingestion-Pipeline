@@ -10,6 +10,9 @@ LDFLAGS := -s -w \
 
 CMDS := $(notdir $(wildcard cmd/*))
 
+COMPOSE := VERSION=$(VERSION) COMMIT=$(COMMIT) docker compose -f deploy/compose.yaml
+N ?= 10
+
 .DEFAULT_GOAL := help
 
 .PHONY: help
@@ -69,6 +72,35 @@ testvideo: ## Generate the synthetic test video in testdata/
 .PHONY: testsegments
 testsegments: testvideo ## Cut the test video into 4 s segments for synthetic cameras
 	./scripts/cut-segments.sh
+
+.PHONY: up
+up: testsegments ## Build images and start the stack; waits until it is healthy
+	$(COMPOSE) up -d --build --wait
+	@echo "Grafana http://localhost:3000  Prometheus http://localhost:9090  SeaweedFS http://localhost:9333"
+
+.PHONY: fleet
+fleet: testsegments ## Run N synthetic cameras (default 10): make fleet N=50
+	CAMERAS=$(N) $(COMPOSE) up -d --build --wait agent
+
+.PHONY: down
+down: ## Stop the stack, keeping stored data
+	$(COMPOSE) down
+
+.PHONY: reset
+reset: ## Stop the stack and DELETE all stored segments and metrics
+	$(COMPOSE) down -v
+
+.PHONY: ps
+ps: ## Show stack status
+	$(COMPOSE) ps
+
+.PHONY: logs
+logs: ## Follow gateway and agent logs
+	$(COMPOSE) logs -f gateway agent
+
+.PHONY: psql
+psql: ## Open psql on the stack's database
+	$(COMPOSE) exec postgres psql -U vip -d vip
 
 .PHONY: clean
 clean: ## Remove build output and generated test media

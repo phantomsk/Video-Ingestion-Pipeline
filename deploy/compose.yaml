@@ -1,0 +1,121 @@
+# Local stack: data tier, one gateway, one agent process, and monitoring.
+# Start it with `make up`; scale cameras with `make fleet N=50`.
+#
+# Credentials here are for local development only.
+name: vip
+
+x-app: &app
+  build:
+    context: ..
+    args:
+      VERSION: ${VERSION:-dev}
+      COMMIT: ${COMMIT:-unknown}
+  image: vip:${VERSION:-dev}
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: vip
+      POSTGRES_PASSWORD: vip
+      POSTGRES_DB: vip
+    ports:
+      - "15432:5432" # 15432 on the host avoids clashing with a local Postgres
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "vip", "-d", "vip"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.56
+    command:
+      - server
+      - -dir=/data
+      - -s3
+      - -s3.config=/etc/seaweedfs/s3.json
+      - -master.volumeSizeLimitMB=1024
+    ports:
+      - "8333:8333" # S3 API
+      - "9333:9333" # master UI
+    volumes:
+      - seaweeddata:/data
+      - ./seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8333/healthz"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  gateway:
+    <<: *app
+    command: ["gateway"]
+    environment:
+      POSTGRES_URL: postgres://vip:vip@postgres:5432/vip?sslmode=disable
+      S3_ENDPOINT: http://seaweedfs:8333
+      S3_BUCKET: segments
+      S3_ACCESS_KEY: vip-access-key
+      S3_SECRET_KEY: vip-secret-key-local-only
+    ports:
+      - "50051:50051" # gRPC
+      - "2112:2112"   # metrics and health
+    depends_on:
+      postgres:
+        condition: service_healthy
+      seaweedfs:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "gateway", "healthcheck"]
+      interval: 2s
+      timeout: 4s
+      retries: 30
+      start_period: 5s
+
+  agent:
+    <<: *app
+    command: ["agent"]
+    environment:
+      AGENT_GATEWAY_ADDR: gateway:50051
+      AGENT_CAMERAS: ${CAMERAS:-10}
+      AGENT_TENANTS: ${TENANTS:-2}
+      AGENT_SEGMENTS_DIR: /segments
+    ports:
+      - "2113:2113" # metrics
+    volumes:
+      - ../testdata/segments:/segments:ro
+    depends_on:
+      gateway:
+        condition: service_healthy
+
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - promdata:/prometheus
+
+  grafana:
+    image: grafana/grafana:13.3.2
+    environment:
+      # Local only: open Grafana without a login.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+    depends_on:
+      - prometheus
+
+volumes:
+  pgdata:
+  seaweeddata:
+  promdata:
