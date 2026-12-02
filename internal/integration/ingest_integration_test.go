@@ -76,8 +76,19 @@ func setup(t *testing.T) *env {
 			Reader: strings.NewReader(s3cfg), ContainerFilePath: "/etc/seaweedfs/s3.json", FileMode: 0o644,
 		}),
 		testcontainers.WithCmd("server", "-dir=/data", "-s3", "-s3.config=/etc/seaweedfs/s3.json", "-master.volumeSizeLimitMB=256"),
-		testcontainers.WithExposedPorts("8333/tcp"),
-		testcontainers.WithWaitStrategy(wait.ForLog("Start Seaweed S3 API Server").WithStartupTimeout(2*time.Minute)),
+		testcontainers.WithExposedPorts("8333/tcp", "9333/tcp"),
+		// The S3 server logs that it started seconds before a volume server
+		// can take writes; the first write then stalls while volumes are
+		// created. Ready means the master can assign a file ID, which also
+		// makes it create the first volumes.
+		testcontainers.WithWaitStrategy(
+			wait.ForHTTP("/dir/assign").WithPort("9333/tcp").
+				WithResponseMatcher(func(body io.Reader) bool {
+					b, _ := io.ReadAll(body)
+					return strings.Contains(string(b), `"fid"`)
+				}).
+				WithStartupTimeout(2*time.Minute),
+		),
 	)
 	testcontainers.CleanupContainer(t, sw)
 	if err != nil {
