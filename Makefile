@@ -66,6 +66,10 @@ check: vet lint test ## Everything CI runs on every push
 testvideo: ## Generate the synthetic test video in testdata/
 	./scripts/gen-testvideo.sh
 
+.PHONY: testsegments
+testsegments: testvideo ## Cut the test video into 4 s segments for synthetic cameras
+	./scripts/cut-segments.sh
+
 .PHONY: clean
 clean: ## Remove build output and generated test media
 	rm -rf bin/ coverage.out testdata/*.ts testdata/segments/
