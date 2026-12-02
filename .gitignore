@@ -12,8 +12,8 @@ coverage.*
 /.data/
 
 # Tool output written by local Claude Code plugins
-/receipts/
-/review-receipts/
+receipts/
+review-receipts/
 
 # Editors and OS
 .DS_Store
