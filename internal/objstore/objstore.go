@@ -140,13 +140,38 @@ func (s *Store) EnsureBucket(ctx context.Context) error {
 	return fmt.Errorf("create bucket %q: %w", s.bucket, err)
 }
 
-// WaitReady retries EnsureBucket until it succeeds or ctx is done, so a
-// gateway that starts before object storage waits instead of crashing.
+// probeKey is written and deleted by WaitReady. '.' is not allowed in tenant
+// IDs, so it can never collide with a segment key.
+const probeKey = ".probe/ready"
+
+// probeWrite proves the bucket accepts writes. On SeaweedFS the first write
+// to a bucket also creates its storage volumes, which takes seconds; doing it
+// here keeps that delay out of the first real upload.
+func (s *Store) probeWrite(ctx context.Context) error {
+	body := []byte("ok")
+	if _, err := s.client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: &s.bucket, Key: aws.String(probeKey),
+		Body: bytes.NewReader(body), ContentLength: aws.Int64(int64(len(body))),
+	}); err != nil {
+		return fmt.Errorf("probe write: %w", err)
+	}
+	if _, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &s.bucket, Key: aws.String(probeKey)}); err != nil {
+		return fmt.Errorf("probe delete: %w", err)
+	}
+	return nil
+}
+
+// WaitReady creates the bucket if needed and proves it accepts writes,
+// retrying until it succeeds or ctx is done, so a gateway that starts before
+// object storage waits instead of crashing or failing its first uploads.
 func (s *Store) WaitReady(ctx context.Context) error {
 	delay := 250 * time.Millisecond
 	for {
-		attemptCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		attemptCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		err := s.EnsureBucket(attemptCtx)
+		if err == nil {
+			err = s.probeWrite(attemptCtx)
+		}
 		cancel()
 		if err == nil {
 			return nil
