@@ -1,0 +1,10 @@
+# Keep the build context small and free of local data.
+.git
+.github
+bin
+testdata
+.data
+receipts
+review-receipts
+coverage.*
+*.md
