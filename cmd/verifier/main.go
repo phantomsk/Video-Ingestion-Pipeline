@@ -74,7 +74,11 @@ func main() {
 }
 
 func run(ctx context.Context, stateDir string, deep bool) (verify.Report, error) {
-	pool, err := db.Open(ctx, env("POSTGRES_URL", defaultPostgresURL))
+	// Fail fast if the stack is not running, instead of retrying for the
+	// whole -timeout.
+	connCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	pool, err := db.Open(connCtx, env("POSTGRES_URL", defaultPostgresURL))
 	if err != nil {
 		return verify.Report{}, err
 	}
