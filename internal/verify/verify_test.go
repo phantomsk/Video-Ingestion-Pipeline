@@ -89,6 +89,10 @@ func TestFailures(t *testing.T) {
 			},
 			check: func(r Report) bool { return r.ReusedSeqs == 1 },
 		},
+		"reused seq with identical bytes": {
+			edit:  func(in *Input) { in.Ledger = append(in.Ledger, recorded("cam-1", 1)) },
+			check: func(r Report) bool { return r.ReusedSeqs == 1 },
+		},
 		"duplicate row": {
 			edit:  func(in *Input) { in.Rows = append(in.Rows, row("cam-1", 0)) },
 			check: func(r Report) bool { return r.DuplicateRows == 1 },

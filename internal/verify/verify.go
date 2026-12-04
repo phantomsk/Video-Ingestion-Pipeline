@@ -12,7 +12,7 @@
 //
 // Independently of that, it counts problems that mean the system broke a
 // promise: a row whose checksum differs from what the camera recorded, a
-// sequence number recorded twice with different bytes, two rows for one
+// sequence number recorded twice, two rows for one
 // (camera, seq), and rows whose object is missing. Any of those, or any lost
 // segment, fails the check. Orphan objects (stored but never indexed, which a
 // gateway crash between PUT and INSERT leaves) and skipped sequence numbers
@@ -113,13 +113,15 @@ func Analyze(in Input) Report {
 		}
 		switch rec.Status {
 		case ledger.Recorded:
-			if f.recorded && f.sha != rec.SHA256 {
+			// A camera writes one recorded line per seq (startup recovery
+			// adds one only if it is missing), so a second line means the
+			// number was handed out twice, whatever the bytes.
+			if f.recorded {
 				r.ReusedSeqs++
 				r.example("reused_seqs", k.String())
+				continue
 			}
-			if !f.recorded {
-				f.recorded, f.sha = true, rec.SHA256
-			}
+			f.recorded, f.sha = true, rec.SHA256
 		case ledger.Quarantined:
 			f.quarantined = true
 		case ledger.DroppedPolicy:
