@@ -192,7 +192,7 @@ How the agent treats each result. This table is the retry policy, and the chaos 
 - Migrations take a Postgres advisory lock, so B6's three gateways can start at once.
 - `gateway healthcheck` subcommand for compose, since the distroless image has no shell.
 - `cmd/segctl` lists and downloads segments, verifying each download against the indexed SHA-256.
-- **Temporary until B2:** each camera's first sequence number is the start time in milliseconds, so a restarted agent never reuses numbers. B2 replaces this with the persisted counter.
+- B1 started each camera's sequence numbers from the clock in milliseconds; B2 replaced that with the persisted counter.
 
 ## B2: Durable edge and the verifier
 
@@ -207,6 +207,19 @@ How the agent treats each result. This table is the retry policy, and the chaos 
 - [code] Crash test: start an agent, `kill -9` it at random points 50 times, restart each time, run the verifier
 
 **Done when:** the 50-kill crash test passes the verifier with zero lost and zero reused sequence numbers.
+
+**As built**, beyond the list above:
+
+- Order of writes for each segment: reserve the seq (counter saved first), record, write it durably to the queue, write the `recorded` ledger line, and only then let the uploader see it. The queue's commit point is renaming the `.meta` into `queue/`, after the `.ts` rename is flushed, so a crash leaves a complete entry or nothing. The first version wrote the ledger line after publishing to the uploader. A `kill -9` in that gap could leave a stored segment the ledger never mentions, so the crash test now also requires `unledgered_rows` to be 0. `internal/durable` holds the shared write-to-temp, fsync, rename, fsync-directory helper.
+- Startup repair: the camera adds a `recorded` line for any queued segment the ledger is missing (a crash between the two writes), quarantines damaged queue entries, and raises the counter above every seq in the queue and ledger. So even a lost or stale counter file cannot cause reuse. The crash test confirmed this: with counter saving disabled, the test still passed because of this step, and it failed (440 reused) only when both were disabled.
+- Each camera's state directory is locked with `flock`, so two processes pointed at the same directory fail instead of sharing sequence numbers. The OS releases the lock on `kill -9`.
+- The uploader verifies the queued bytes against their checksum before sending, and quarantines local corruption instead of uploading it.
+- The verifier counts any second `recorded` line for a seq as reuse, even with identical bytes, since the synthetic library repeats segments. It also reports `pending` (still queued), `quarantined`, `missing_objects`, `unledgered_rows` and `skipped_seqs`. `-deep` downloads every object and checks its bytes. It reads ledgers, then queues, then the index, then storage, so a segment that moves forward mid-read is never counted as lost.
+- `make crashtest` runs the crash test, which is also part of `make itest` and CI. It uses 100 ms segments and 3 cameras, so each run kills during recording, queue writes and uploads. Result with the final code, 50 kills in 68 s: 1051 stored, 0 lost, 0 reused, 0 pending, 0 unledgered, every object re-downloaded and verified. Deleting from the queue before the ack made it fail with 11 lost in 20 kills.
+- Compose run with 10 cameras: stopping the gateway for 30 s queued 75 segments on disk. After the gateway restarted, the backlog drained in 27 s: 92 retries, 0 dropped. A `docker kill` (SIGKILL) of the agent then restarted cleanly, and `make verify ARGS=-deep` passed.
+- Compose: the agent's state lives on the `agentstate` volume, owned by the image's non-root user. `make verify [ARGS=-deep]` runs the verifier in a one-off container against that volume. `make reset` deletes it along with everything else.
+- Only the gateway service builds the image; the agent and verifier reuse it. Three services building one tag at once failed with "image already exists". The image is tagged `vip:local` rather than by git version, which went stale after each commit (`make verify` looked for an image that was never built) and left an image behind per commit. The binaries still report their version.
+- Queue limit default: 1 GiB per camera, about 90 minutes of 1.5 Mbps video. Ledgers are never rotated yet; at about 200 bytes per segment that is about 4 MB per camera per day.
 
 ## B3: Real RTSP source
 
