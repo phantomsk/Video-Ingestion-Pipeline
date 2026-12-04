@@ -46,6 +46,7 @@ const (
 
 // env is one gateway wired to fresh containers.
 type env struct {
+	addr   string // gateway gRPC address
 	pool   *pgxpool.Pool
 	store  *objstore.Store
 	index  *db.Index
@@ -134,7 +135,7 @@ func setup(t *testing.T) *env {
 	}
 	t.Cleanup(func() { _ = conn.Close() })
 
-	return &env{pool: pool, store: store, index: index, client: ingestv1.NewIngestServiceClient(conn)}
+	return &env{addr: ln.Addr().String(), pool: pool, store: store, index: index, client: ingestv1.NewIngestServiceClient(conn)}
 }
 
 func request(camera string, seq uint64, data []byte) *ingestv1.UploadRequest {
