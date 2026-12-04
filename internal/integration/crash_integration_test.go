@@ -91,8 +91,14 @@ func TestAgentSurvivesKill9(t *testing.T) {
 	// try again.
 	drained := false
 	for attempt := 0; attempt < 5 && !drained; attempt++ {
+		running := countLines(t, logPath, "cameras running")
 		cmd := start()
 		deadline := time.Now().Add(60 * time.Second)
+		// Wait until the agent has installed its signal handler (it logs
+		// "cameras running" after that); a SIGTERM before then kills it.
+		for countLines(t, logPath, "cameras running") == running && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
 		for queued(t, stateDir) > 0 && time.Now().Before(deadline) {
 			time.Sleep(5 * time.Millisecond)
 		}
@@ -172,6 +178,15 @@ func queued(t *testing.T, stateDir string) int {
 		n += len(q)
 	}
 	return n
+}
+
+func countLines(t *testing.T, path, substr string) int {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return bytes.Count(b, []byte(substr))
 }
 
 func tail(b []byte, n int) []byte {
