@@ -4,13 +4,11 @@
 # Credentials here are for local development only.
 name: vip
 
+# Every app service runs the same image. Only the gateway builds it: several
+# services building one tag at once race and fail with "already exists".
 x-app: &app
-  build:
-    context: ..
-    args:
-      VERSION: ${VERSION:-dev}
-      COMMIT: ${COMMIT:-unknown}
-  image: vip:${VERSION:-dev}
+  image: vip:local # one tag, so images do not pile up per commit; binaries carry the version
+  pull_policy: never # built locally, never on a registry
   restart: unless-stopped
 
 services:
@@ -52,6 +50,11 @@ services:
 
   gateway:
     <<: *app
+    build:
+      context: ..
+      args:
+        VERSION: ${VERSION:-dev}
+        COMMIT: ${COMMIT:-unknown}
     command: ["gateway"]
     environment:
       POSTGRES_URL: postgres://vip:vip@postgres:5432/vip?sslmode=disable
@@ -82,13 +85,33 @@ services:
       AGENT_CAMERAS: ${CAMERAS:-10}
       AGENT_TENANTS: ${TENANTS:-2}
       AGENT_SEGMENTS_DIR: /segments
+      # Queues, ledgers, and sequence counters. On a volume, so they survive
+      # container restarts and recreation; `make reset` deletes them.
+      AGENT_STATE_DIR: /var/lib/vip-agent
+      AGENT_QUEUE_MAX_BYTES: ${QUEUE_MAX_BYTES:-1073741824} # per camera
     ports:
       - "2113:2113" # metrics
     volumes:
       - ../testdata/segments:/segments:ro
+      - agentstate:/var/lib/vip-agent
     depends_on:
       gateway:
         condition: service_healthy
+
+  # Not started by `make up`; `make verify` runs it once.
+  verifier:
+    <<: *app
+    profiles: ["tools"]
+    restart: "no"
+    command: ["verifier", "-state", "/var/lib/vip-agent"]
+    environment:
+      POSTGRES_URL: postgres://vip:vip@postgres:5432/vip?sslmode=disable
+      S3_ENDPOINT: http://seaweedfs:8333
+      S3_BUCKET: segments
+      S3_ACCESS_KEY: vip-access-key
+      S3_SECRET_KEY: vip-secret-key-local-only
+    volumes:
+      - agentstate:/var/lib/vip-agent:ro
 
   prometheus:
     image: prom/prometheus:v3.16.0
@@ -119,3 +142,4 @@ volumes:
   pgdata:
   seaweeddata:
   promdata:
+  agentstate:

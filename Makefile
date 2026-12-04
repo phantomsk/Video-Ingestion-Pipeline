@@ -36,6 +36,10 @@ test: ## Run unit tests with the race detector
 itest: ## Run integration tests (needs a running Docker daemon)
 	go test -race -count=1 -tags integration ./...
 
+.PHONY: crashtest
+crashtest: ## Kill -9 an agent 50 times, then verify nothing was lost (needs Docker)
+	go test -count=1 -tags integration -run TestAgentSurvivesKill9 -v ./internal/integration/
+
 .PHONY: cover
 cover: ## Run unit tests and open a coverage report
 	go test -race -count=1 -coverprofile=coverage.out ./...
@@ -82,12 +86,16 @@ up: testsegments ## Build images and start the stack; waits until it is healthy
 fleet: testsegments ## Run N synthetic cameras (default 10): make fleet N=50
 	CAMERAS=$(N) $(COMPOSE) up -d --build --wait agent
 
+.PHONY: verify
+verify: ## Check every recorded segment is stored: make verify [ARGS=-deep]
+	$(COMPOSE) run --rm verifier verifier -state /var/lib/vip-agent $(ARGS)
+
 .PHONY: down
 down: ## Stop the stack, keeping stored data
 	$(COMPOSE) down
 
 .PHONY: reset
-reset: ## Stop the stack and DELETE all stored segments and metrics
+reset: ## Stop the stack and DELETE stored segments, agent queues, and metrics
 	$(COMPOSE) down -v
 
 .PHONY: ps
