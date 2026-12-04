@@ -120,7 +120,7 @@ func newHarness(t *testing.T, client *scripted, seqs ...uint64) *harness {
 			TenantID: "tenant-1", CameraID: "cam-0001", Seq: s, StartTime: time.Now().Add(-time.Minute),
 			Duration: 4 * time.Second, SHA256: sha256.Sum256(data), Size: int64(len(data)),
 		}
-		if err := q.Append(m, data); err != nil {
+		if err := q.Append(m, data, nil); err != nil {
 			t.Fatal(err)
 		}
 	}

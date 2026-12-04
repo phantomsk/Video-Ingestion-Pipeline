@@ -10,10 +10,11 @@
 //	lock          held while the camera runs, so two processes can't share the directory
 //
 // Recording a segment: reserve its seq (saved to disk first), record it,
-// append it to the queue, then add a "recorded" line to the ledger. A crash
-// before the queue append loses only a segment that was still being recorded,
-// and its seq is simply skipped. A crash between the append and the ledger
-// line is repaired at startup.
+// write it durably to the queue, add a "recorded" line to the ledger, and
+// only then let the uploader see it. A crash before the queue write loses
+// only a segment that was still being recorded, and its seq is simply
+// skipped. A crash between the queue write and the ledger line is repaired at
+// startup, which is safe because the uploader cannot have sent it yet.
 package agent
 
 import (
@@ -264,11 +265,12 @@ func (c *Camera) record(ctx context.Context, log *slog.Logger, seqs *seqstore.St
 		if err := c.makeRoom(log, led, q, m.Size); err != nil {
 			return err
 		}
-		if err := q.Append(m, rec.Data); err != nil {
+		// The ledger line is written once the segment is durable, but before
+		// the uploader can see it: otherwise the uploader could send and
+		// delete it, and a crash before the line would leave a stored
+		// segment the ledger never mentions.
+		if err := q.Append(m, rec.Data, func() error { return led.Append(recordedLine(m)) }); err != nil {
 			return fmt.Errorf("queue seq %d: %w", seq, err)
-		}
-		if err := led.Append(recordedLine(m)); err != nil {
-			return err
 		}
 		c.Metrics.recorded.Inc()
 	}

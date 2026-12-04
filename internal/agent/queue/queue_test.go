@@ -2,6 +2,7 @@ package queue
 
 import (
 	"crypto/sha256"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -33,7 +34,7 @@ func mustOpen(t *testing.T, dir string) (*Queue, []Damaged) {
 func appendN(t *testing.T, q *Queue, seqs ...uint64) {
 	t.Helper()
 	for _, s := range seqs {
-		if err := q.Append(seg(s, data(s)), data(s)); err != nil {
+		if err := q.Append(seg(s, data(s)), data(s), nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -84,10 +85,10 @@ func TestOrderSurvivesRestart(t *testing.T) {
 func TestAppendRejectsOutOfOrderSeq(t *testing.T) {
 	q, _ := mustOpen(t, t.TempDir())
 	appendN(t, q, 5)
-	if err := q.Append(seg(5, data(5)), data(5)); err == nil {
+	if err := q.Append(seg(5, data(5)), data(5), nil); err == nil {
 		t.Error("Append accepted a repeated seq")
 	}
-	if err := q.Append(seg(4, data(4)), data(4)); err == nil {
+	if err := q.Append(seg(4, data(4)), data(4), nil); err == nil {
 		t.Error("Append accepted a lower seq")
 	}
 }
@@ -171,5 +172,32 @@ func TestReadDir(t *testing.T) {
 	}
 	if got, err := ReadDir(filepath.Join(dir, "missing")); err != nil || got != nil {
 		t.Errorf("ReadDir of missing dir = %v, %v", got, err)
+	}
+}
+
+func TestCommittedRunsBeforeTheEntryIsVisible(t *testing.T) {
+	dir := t.TempDir()
+	q, _ := mustOpen(t, dir)
+	var visibleDuringCallback bool
+	err := q.Append(seg(1, data(1)), data(1), func() error {
+		_, visibleDuringCallback = q.Oldest()
+		return nil
+	})
+	if err != nil || visibleDuringCallback {
+		t.Fatalf("Append = %v; entry visible during callback = %v", err, visibleDuringCallback)
+	}
+
+	// A failing callback leaves the entry unpublished, but durable: the next
+	// Open loads it.
+	errLedger := errors.New("ledger write failed")
+	if err := q.Append(seg(2, data(2)), data(2), func() error { return errLedger }); !errors.Is(err, errLedger) {
+		t.Fatalf("Append = %v, want the callback's error", err)
+	}
+	if got := seqs(q.Entries()); !slices.Equal(got, []uint64{1}) {
+		t.Errorf("entries = %v, want [1]", got)
+	}
+	q2, _ := mustOpen(t, dir)
+	if got := seqs(q2.Entries()); !slices.Equal(got, []uint64{1, 2}) {
+		t.Errorf("after reopen entries = %v, want [1 2]", got)
 	}
 }

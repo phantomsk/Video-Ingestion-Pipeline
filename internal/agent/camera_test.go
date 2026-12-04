@@ -218,7 +218,7 @@ func TestRecoveryRepairsLedgerAndCounter(t *testing.T) {
 		TenantID: "tenant-1", CameraID: "cam-0001", Seq: 50, StartTime: time.Now(),
 		Duration: 4 * time.Second, SHA256: sha256.Sum256(data), Size: int64(len(data)),
 	}
-	if err := q.Append(m, data); err != nil {
+	if err := q.Append(m, data, nil); err != nil {
 		t.Fatal(err)
 	}
 

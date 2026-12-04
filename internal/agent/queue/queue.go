@@ -224,7 +224,13 @@ func (q *Queue) metaPath(seq uint64) string         { return filepath.Join(q.que
 
 // Append durably adds a segment. m.Size must equal len(data), and m.Seq must
 // be above every seq already queued.
-func (q *Queue) Append(m segment.Meta, data []byte) error {
+//
+// If committed is not nil, it runs after the segment is durable on disk but
+// before Oldest can return it, so whatever it records (the camera writes its
+// ledger line) is in place before an uploader can send and delete the
+// segment. If it fails, the segment stays on disk unpublished, and the next
+// Open loads it.
+func (q *Queue) Append(m segment.Meta, data []byte, committed func() error) error {
 	if m.Size != int64(len(data)) {
 		return fmt.Errorf("size %d does not match %d bytes of data", m.Size, len(data))
 	}
@@ -262,6 +268,11 @@ func (q *Queue) Append(m segment.Meta, data []byte) error {
 	}
 	if err := durable.SyncDir(q.queueDir); err != nil {
 		return err
+	}
+	if committed != nil {
+		if err := committed(); err != nil {
+			return err
+		}
 	}
 
 	q.mu.Lock()

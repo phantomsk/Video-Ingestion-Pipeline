@@ -117,9 +117,11 @@ func TestAgentSurvivesKill9(t *testing.T) {
 	if !r.OK {
 		t.Error("verifier failed")
 	}
-	if r.Lost != 0 || r.ReusedSeqs != 0 || r.ChecksumMismatch != 0 || r.Quarantined != 0 || r.Pending != 0 {
-		t.Errorf("lost=%d reused=%d mismatch=%d quarantined=%d pending=%d; want all 0",
-			r.Lost, r.ReusedSeqs, r.ChecksumMismatch, r.Quarantined, r.Pending)
+	// unledgered_rows must be 0 too: every stored segment must be one the
+	// ledger knows the camera recorded.
+	if r.Lost != 0 || r.ReusedSeqs != 0 || r.ChecksumMismatch != 0 || r.Quarantined != 0 || r.Pending != 0 || r.UnledgeredRows != 0 {
+		t.Errorf("lost=%d reused=%d mismatch=%d quarantined=%d pending=%d unledgered=%d; want all 0",
+			r.Lost, r.ReusedSeqs, r.ChecksumMismatch, r.Quarantined, r.Pending, r.UnledgeredRows)
 	}
 	if r.Cameras != crashCameras || r.Stored < kills {
 		t.Errorf("only %d segments stored from %d cameras; the test did not exercise much", r.Stored, r.Cameras)
