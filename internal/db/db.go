@@ -101,29 +101,43 @@ type Row struct {
 	ReceivedAt time.Time
 }
 
+const rowColumns = `tenant_id, camera_id, seq, start_time, duration_ms, size_bytes, sha256, object_key, received_at`
+
 // List returns up to limit of a camera's most recent segments, newest first.
 func (ix *Index) List(ctx context.Context, cameraID string, limit int) ([]Row, error) {
-	rows, err := ix.pool.Query(ctx, `
-		SELECT tenant_id, camera_id, seq, start_time, duration_ms, size_bytes, sha256, object_key, received_at
+	rows, err := ix.pool.Query(ctx, `SELECT `+rowColumns+`
 		FROM segments WHERE camera_id = $1 ORDER BY seq DESC LIMIT $2`, cameraID, limit)
 	if err != nil {
 		return nil, err
 	}
-	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (Row, error) {
-		var (
-			out   Row
-			seq   int64
-			durMS int64
-			sum   []byte
-		)
-		err := r.Scan(&out.Meta.TenantID, &out.Meta.CameraID, &seq, &out.Meta.StartTime,
-			&durMS, &out.Meta.Size, &sum, &out.ObjectKey, &out.ReceivedAt)
-		if err != nil {
-			return Row{}, err
-		}
-		out.Meta.Seq = uint64(seq) // the CHECK constraint keeps seq >= 0
-		out.Meta.Duration = time.Duration(durMS) * time.Millisecond
-		copy(out.Meta.SHA256[:], sum)
-		return out, nil
-	})
+	return pgx.CollectRows(rows, scanRow)
+}
+
+// ListCameras returns every row for the given cameras, ordered by camera and
+// seq. The verifier uses it to compare the index with agent ledgers.
+func (ix *Index) ListCameras(ctx context.Context, cameraIDs []string) ([]Row, error) {
+	rows, err := ix.pool.Query(ctx, `SELECT `+rowColumns+`
+		FROM segments WHERE camera_id = ANY($1) ORDER BY camera_id, seq`, cameraIDs)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, scanRow)
+}
+
+func scanRow(r pgx.CollectableRow) (Row, error) {
+	var (
+		out   Row
+		seq   int64
+		durMS int64
+		sum   []byte
+	)
+	err := r.Scan(&out.Meta.TenantID, &out.Meta.CameraID, &seq, &out.Meta.StartTime,
+		&durMS, &out.Meta.Size, &sum, &out.ObjectKey, &out.ReceivedAt)
+	if err != nil {
+		return Row{}, err
+	}
+	out.Meta.Seq = uint64(seq) // the CHECK constraint keeps seq >= 0
+	out.Meta.Duration = time.Duration(durMS) * time.Millisecond
+	copy(out.Meta.SHA256[:], sum)
+	return out, nil
 }

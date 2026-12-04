@@ -225,3 +225,20 @@ func (s *Store) Get(ctx context.Context, key string) (Object, error) {
 	}
 	return Object{Data: data, Meta: meta}, nil
 }
+
+// List returns the keys and sizes of every object whose key starts with
+// prefix.
+func (s *Store) List(ctx context.Context, prefix string) (map[string]int64, error) {
+	out := map[string]int64{}
+	p := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{Bucket: &s.bucket, Prefix: &prefix})
+	for p.HasMorePages() {
+		page, err := p.NextPage(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("list %s: %w", prefix, err)
+		}
+		for _, o := range page.Contents {
+			out[aws.ToString(o.Key)] = aws.ToInt64(o.Size)
+		}
+	}
+	return out, nil
+}
