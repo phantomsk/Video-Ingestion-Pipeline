@@ -9,11 +9,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sync"
 	"syscall"
 	"time"
@@ -25,6 +27,7 @@ import (
 	ingestv1 "github.com/phantomsk/video-ingestion-pipeline/gen/ingest/v1"
 	"github.com/phantomsk/video-ingestion-pipeline/internal/agent"
 	"github.com/phantomsk/video-ingestion-pipeline/internal/agent/source"
+	"github.com/phantomsk/video-ingestion-pipeline/internal/agent/uploader"
 	"github.com/phantomsk/video-ingestion-pipeline/internal/buildinfo"
 	"github.com/phantomsk/video-ingestion-pipeline/internal/metrics"
 	"github.com/phantomsk/video-ingestion-pipeline/internal/segment"
@@ -40,6 +43,10 @@ type config struct {
 	segmentsDir     string
 	segmentDuration time.Duration
 	uploadTimeout   time.Duration
+	stateDir        string
+	queueMaxBytes   int64
+	retryBase       time.Duration
+	retryMax        time.Duration
 }
 
 func env(name, def string) string {
@@ -52,6 +59,16 @@ func env(name, def string) string {
 func envInt(name string, def int) int {
 	if v, ok := os.LookupEnv(name); ok {
 		var n int
+		if _, err := fmt.Sscan(v, &n); err == nil {
+			return n
+		}
+	}
+	return def
+}
+
+func envInt64(name string, def int64) int64 {
+	if v, ok := os.LookupEnv(name); ok {
+		var n int64
 		if _, err := fmt.Sscan(v, &n); err == nil {
 			return n
 		}
@@ -79,6 +96,10 @@ func parseFlags() (config, bool) {
 	flag.StringVar(&c.segmentsDir, "segments-dir", env("AGENT_SEGMENTS_DIR", "testdata/segments"), "pre-cut .ts segments for synthetic cameras (AGENT_SEGMENTS_DIR)")
 	flag.DurationVar(&c.segmentDuration, "segment-duration", envDuration("AGENT_SEGMENT_DURATION", 4*time.Second), "length of each segment (AGENT_SEGMENT_DURATION)")
 	flag.DurationVar(&c.uploadTimeout, "upload-timeout", envDuration("AGENT_UPLOAD_TIMEOUT", 10*time.Second), "deadline for one Upload call (AGENT_UPLOAD_TIMEOUT)")
+	flag.StringVar(&c.stateDir, "state-dir", env("AGENT_STATE_DIR", ".data/agent"), "directory for each camera's queue, ledger, and sequence counter (AGENT_STATE_DIR)")
+	flag.Int64Var(&c.queueMaxBytes, "queue-max-bytes", envInt64("AGENT_QUEUE_MAX_BYTES", 1<<30), "per-camera queue limit; beyond it the oldest segments are dropped (AGENT_QUEUE_MAX_BYTES)")
+	flag.DurationVar(&c.retryBase, "retry-base", envDuration("AGENT_RETRY_BASE", uploader.DefaultBackoff.Base), "first retry backoff ceiling (AGENT_RETRY_BASE)")
+	flag.DurationVar(&c.retryMax, "retry-max", envDuration("AGENT_RETRY_MAX", uploader.DefaultBackoff.Max), "largest retry backoff (AGENT_RETRY_MAX)")
 	version := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 	return c, *version
@@ -93,6 +114,15 @@ func (c config) validate() error {
 	}
 	if c.cameraOffset < 0 {
 		return fmt.Errorf("-camera-offset must not be negative, got %d", c.cameraOffset)
+	}
+	if c.queueMaxBytes < segment.MaxObjectSize {
+		return fmt.Errorf("-queue-max-bytes must be at least %d (one maximum-size segment), got %d", segment.MaxObjectSize, c.queueMaxBytes)
+	}
+	if c.retryBase <= 0 || c.retryMax < c.retryBase {
+		return fmt.Errorf("need 0 < -retry-base <= -retry-max, got %v and %v", c.retryBase, c.retryMax)
+	}
+	if c.stateDir == "" {
+		return errors.New("-state-dir is required")
 	}
 	if id := cameraID(c.cameraPrefix, c.cameraOffset+c.cameras-1); !segment.ValidID(id) {
 		return fmt.Errorf("-camera-prefix %q makes invalid camera IDs like %q", c.cameraPrefix, id)
@@ -121,7 +151,8 @@ func run(cfg config, log *slog.Logger) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	log.Info("starting", "build", buildinfo.Get().String(), "gateway", cfg.gatewayAddr, "cameras", cfg.cameras, "tenants", cfg.tenants)
+	log.Info("starting", "build", buildinfo.Get().String(), "gateway", cfg.gatewayAddr, "cameras", cfg.cameras,
+		"tenants", cfg.tenants, "state_dir", cfg.stateDir, "queue_max_bytes", cfg.queueMaxBytes)
 
 	lib, err := source.LoadLibrary(cfg.segmentsDir)
 	if err != nil {
@@ -149,11 +180,6 @@ func run(cfg config, log *slog.Logger) error {
 	}
 	go httpSrv.Serve()
 
-	// B1 stand-in for persisted sequence numbers (B2): start from the clock
-	// in milliseconds. Segments are seconds apart, so a restarted camera's
-	// numbers are always above any it used before.
-	firstSeq := uint64(time.Now().UnixMilli()) // the clock is after 1970, so this is positive
-
 	now := time.Now()
 	var wg sync.WaitGroup
 	errs := make(chan error, cfg.cameras)
@@ -169,8 +195,10 @@ func run(cfg config, log *slog.Logger) error {
 			CameraID:      id,
 			Source:        src,
 			Client:        client,
+			StateDir:      filepath.Join(cfg.stateDir, id),
+			QueueMaxBytes: cfg.queueMaxBytes,
 			UploadTimeout: cfg.uploadTimeout,
-			FirstSeq:      firstSeq,
+			Backoff:       uploader.Backoff{Base: cfg.retryBase, Max: cfg.retryMax},
 			Metrics:       m,
 			Log:           log,
 		}

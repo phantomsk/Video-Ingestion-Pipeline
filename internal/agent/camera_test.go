@@ -6,6 +6,8 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -17,47 +19,31 @@ import (
 	"google.golang.org/grpc/status"
 
 	ingestv1 "github.com/phantomsk/video-ingestion-pipeline/gen/ingest/v1"
+	"github.com/phantomsk/video-ingestion-pipeline/internal/agent/ledger"
+	"github.com/phantomsk/video-ingestion-pipeline/internal/agent/queue"
 	"github.com/phantomsk/video-ingestion-pipeline/internal/agent/source"
+	"github.com/phantomsk/video-ingestion-pipeline/internal/agent/uploader"
+	"github.com/phantomsk/video-ingestion-pipeline/internal/segment"
 )
 
-// listSource returns its segments, then fails with errEnd.
+// listSource returns its segments, then blocks until ctx is done, like a
+// camera between segments.
 type listSource struct {
+	mu   sync.Mutex
 	recs []source.Recorded
-	err  error
 }
-
-var errEnd = errors.New("end of test source")
 
 func (s *listSource) Next(ctx context.Context) (source.Recorded, error) {
-	if err := ctx.Err(); err != nil {
-		return source.Recorded{}, err
+	s.mu.Lock()
+	if len(s.recs) > 0 {
+		r := s.recs[0]
+		s.recs = s.recs[1:]
+		s.mu.Unlock()
+		return r, nil
 	}
-	if len(s.recs) == 0 {
-		if s.err != nil {
-			return source.Recorded{}, s.err
-		}
-		return source.Recorded{}, errEnd
-	}
-	r := s.recs[0]
-	s.recs = s.recs[1:]
-	return r, nil
-}
-
-// fakeClient records requests and fails the ones listed in fail.
-type fakeClient struct {
-	mu   sync.Mutex
-	reqs []*ingestv1.UploadRequest
-	fail map[uint64]codes.Code
-}
-
-func (f *fakeClient) Upload(_ context.Context, req *ingestv1.UploadRequest, _ ...grpc.CallOption) (*ingestv1.UploadResponse, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.reqs = append(f.reqs, req)
-	if code, ok := f.fail[req.GetSeq()]; ok {
-		return nil, status.Error(code, "injected")
-	}
-	return &ingestv1.UploadResponse{}, nil
+	s.mu.Unlock()
+	<-ctx.Done()
+	return source.Recorded{}, ctx.Err()
 }
 
 func recs(n int) []source.Recorded {
@@ -73,32 +59,91 @@ func recs(n int) []source.Recorded {
 	return out
 }
 
-func newCamera(src source.Source, client Uploader, reg prometheus.Registerer) *Camera {
+// fakeClient records requests; while down is set it fails them.
+type fakeClient struct {
+	mu   sync.Mutex
+	reqs []*ingestv1.UploadRequest
+	down bool
+}
+
+func (f *fakeClient) Upload(_ context.Context, req *ingestv1.UploadRequest, _ ...grpc.CallOption) (*ingestv1.UploadResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.down {
+		return nil, status.Error(codes.Unavailable, "down")
+	}
+	f.reqs = append(f.reqs, req)
+	return &ingestv1.UploadResponse{}, nil
+}
+
+func (f *fakeClient) seqs() []uint64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]uint64, len(f.reqs))
+	for i, r := range f.reqs {
+		out[i] = r.GetSeq()
+	}
+	return out
+}
+
+func newCamera(dir string, src source.Source, client uploader.Client) *Camera {
 	return &Camera{
 		TenantID:      "tenant-1",
 		CameraID:      "cam-0001",
 		Source:        src,
 		Client:        client,
+		StateDir:      dir,
+		QueueMaxBytes: segment.MaxObjectSize,
 		UploadTimeout: time.Second,
-		FirstSeq:      100,
-		Metrics:       NewMetrics(reg),
+		Backoff:       uploader.Backoff{Base: time.Millisecond, Max: 5 * time.Millisecond},
+		Metrics:       NewMetrics(prometheus.NewRegistry()),
 		Log:           slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 }
 
-func TestCameraUploadsEverySegment(t *testing.T) {
+// runUntil runs cam until cond holds, then stops it.
+func runUntil(t *testing.T, cam *Camera, cond func() bool) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- cam.Run(ctx) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatalf("condition not met in time (Run returned %v)", <-done)
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("Run stopped early: %v", err)
+		case <-time.After(time.Millisecond):
+		}
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run = %v", err)
+	}
+}
+
+func readLedger(t *testing.T, dir string) []ledger.Record {
+	t.Helper()
+	recs, err := ledger.Read(filepath.Join(dir, LedgerFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return recs
+}
+
+func TestCameraRecordsAndUploadsEverySegment(t *testing.T) {
+	dir := t.TempDir()
 	client := &fakeClient{}
 	segs := recs(3)
-	cam := newCamera(&listSource{recs: segs}, client, prometheus.NewRegistry())
-	if err := cam.Run(context.Background()); !errors.Is(err, errEnd) {
-		t.Fatalf("Run = %v, want the source's error", err)
-	}
-	if len(client.reqs) != 3 {
-		t.Fatalf("uploaded %d segments, want 3", len(client.reqs))
-	}
+	cam := newCamera(dir, &listSource{recs: segs}, client)
+	runUntil(t, cam, func() bool { return len(client.seqs()) == 3 })
+
 	for i, req := range client.reqs {
-		if req.GetSeq() != uint64(100+i) {
-			t.Errorf("request %d seq = %d, want %d", i, req.GetSeq(), 100+i)
+		if req.GetSeq() != uint64(i) {
+			t.Errorf("request %d seq = %d, want %d", i, req.GetSeq(), i)
 		}
 		if sum := sha256.Sum256(segs[i].Data); string(req.GetSha256()) != string(sum[:]) {
 			t.Errorf("request %d has the wrong checksum", i)
@@ -110,35 +155,147 @@ func TestCameraUploadsEverySegment(t *testing.T) {
 			t.Errorf("request %d ids = %s/%s", i, req.GetTenantId(), req.GetCameraId())
 		}
 	}
-	if got := testutil.ToFloat64(cam.Metrics.uploads.WithLabelValues("OK")); got != 3 {
-		t.Errorf("OK uploads = %v, want 3", got)
+	led := readLedger(t, dir)
+	if len(led) != 3 || led[2].Status != ledger.Recorded || led[2].Seq != 2 {
+		t.Errorf("ledger = %+v", led)
 	}
-}
-
-func TestCameraContinuesAfterFailedUpload(t *testing.T) {
-	client := &fakeClient{fail: map[uint64]codes.Code{101: codes.Unavailable}}
-	cam := newCamera(&listSource{recs: recs(3)}, client, prometheus.NewRegistry())
-	_ = cam.Run(context.Background())
-	if len(client.reqs) != 3 {
-		t.Fatalf("uploaded %d segments, want 3 (a failure must not stop the camera)", len(client.reqs))
-	}
-	if got := testutil.ToFloat64(cam.Metrics.uploads.WithLabelValues("Unavailable")); got != 1 {
-		t.Errorf("Unavailable uploads = %v, want 1", got)
-	}
-	// A failed segment's seq is not reused: the next segment gets the next number.
-	if client.reqs[2].GetSeq() != 102 {
-		t.Errorf("third seq = %d, want 102", client.reqs[2].GetSeq())
-	}
-}
-
-func TestCameraStopsCleanlyOnCancel(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	cam := newCamera(&listSource{recs: recs(1)}, &fakeClient{}, prometheus.NewRegistry())
-	if err := cam.Run(ctx); err != nil {
-		t.Errorf("Run after cancel = %v, want nil", err)
+	if left, _ := queue.ReadDir(dir); len(left) != 0 {
+		t.Errorf("queue not empty after acknowledgements: %d", len(left))
 	}
 	if got := testutil.ToFloat64(cam.Metrics.cameras); got != 0 {
 		t.Errorf("cameras gauge = %v after stop, want 0", got)
+	}
+}
+
+func TestSequenceNumbersContinueAcrossRestarts(t *testing.T) {
+	dir := t.TempDir()
+	client := &fakeClient{}
+	seen := map[uint64]bool{}
+	var last uint64
+	for run := range 3 {
+		cam := newCamera(dir, &listSource{recs: recs(2)}, client)
+		before := len(client.seqs())
+		runUntil(t, cam, func() bool { return len(client.seqs()) == before+2 })
+		for _, s := range client.seqs()[before:] {
+			if seen[s] {
+				t.Fatalf("run %d reused seq %d", run, s)
+			}
+			if run > 0 && s <= last {
+				t.Fatalf("run %d seq %d not above previous run's %d", run, s, last)
+			}
+			seen[s] = true
+			last = s
+		}
+	}
+}
+
+func TestSegmentsSurviveAnOutageAndARestart(t *testing.T) {
+	dir := t.TempDir()
+	client := &fakeClient{down: true}
+	cam := newCamera(dir, &listSource{recs: recs(3)}, client)
+	runUntil(t, cam, func() bool { q, _ := queue.ReadDir(dir); return len(q) == 3 })
+
+	client.mu.Lock()
+	client.down = false
+	client.mu.Unlock()
+	cam = newCamera(dir, &listSource{}, client)
+	runUntil(t, cam, func() bool { return len(client.seqs()) == 3 })
+	if got := client.seqs(); got[0] != 0 || got[2] != 2 {
+		t.Errorf("uploaded %v after restart, want [0 1 2]", got)
+	}
+}
+
+// A crash after queueing a segment but before its ledger line, with a stale
+// counter file, is repaired at startup.
+func TestRecoveryRepairsLedgerAndCounter(t *testing.T) {
+	dir := t.TempDir()
+	q, _, err := queue.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("orphan")
+	m := segment.Meta{
+		TenantID: "tenant-1", CameraID: "cam-0001", Seq: 50, StartTime: time.Now(),
+		Duration: 4 * time.Second, SHA256: sha256.Sum256(data), Size: int64(len(data)),
+	}
+	if err := q.Append(m, data); err != nil {
+		t.Fatal(err)
+	}
+
+	client := &fakeClient{}
+	cam := newCamera(dir, &listSource{recs: recs(1)}, client)
+	runUntil(t, cam, func() bool { return len(client.seqs()) == 2 })
+	if got := client.seqs(); got[0] != 50 || got[1] <= 50 {
+		t.Errorf("uploads = %v, want 50 then a new seq above it", got)
+	}
+	led := readLedger(t, dir)
+	if len(led) < 1 || led[0].Seq != 50 || led[0].Status != ledger.Recorded {
+		t.Errorf("ledger = %+v, want the queued seq 50 recorded first", led)
+	}
+}
+
+func TestFullQueueDropsOldestAndRecordsIt(t *testing.T) {
+	dir := t.TempDir()
+	client := &fakeClient{down: true}
+	// Segments a third of the queue limit: the queue holds three.
+	big := make([]source.Recorded, 5)
+	for i := range big {
+		big[i] = source.Recorded{StartTime: time.Now(), Duration: 4 * time.Second, Data: make([]byte, segment.MaxObjectSize/3)}
+		big[i].Data[0] = byte(i)
+	}
+	cam := newCamera(dir, &listSource{recs: big}, client)
+	// 5 recorded + 2 dropped.
+	runUntil(t, cam, func() bool {
+		recs, _ := ledger.Read(filepath.Join(dir, LedgerFile))
+		return len(recs) == 7
+	})
+
+	var dropped []uint64
+	for _, r := range readLedger(t, dir) {
+		if r.Status == ledger.DroppedPolicy {
+			dropped = append(dropped, r.Seq)
+		}
+	}
+	if len(dropped) != 2 || dropped[0] != 0 || dropped[1] != 1 {
+		t.Errorf("dropped = %v, want [0 1]", dropped)
+	}
+	left, _ := queue.ReadDir(dir)
+	if len(left) != 3 {
+		t.Errorf("queue holds %d, want 3", len(left))
+	}
+	if got := testutil.ToFloat64(cam.Metrics.dropped); got != 2 {
+		t.Errorf("dropped metric = %v", got)
+	}
+}
+
+func TestStateDirectoryIsExclusive(t *testing.T) {
+	dir := t.TempDir()
+	first := newCamera(dir, &listSource{}, &fakeClient{})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- first.Run(ctx) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for testutil.ToFloat64(first.Metrics.cameras) != 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+
+	second := newCamera(dir, &listSource{}, &fakeClient{})
+	if err := second.Run(context.Background()); err == nil {
+		t.Error("a second camera ran on the same state directory")
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCorruptCounterStopsTheCamera(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, SeqFile), []byte("garbage"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cam := newCamera(dir, &listSource{}, &fakeClient{})
+	if err := cam.Run(context.Background()); err == nil || errors.Is(err, context.Canceled) {
+		t.Errorf("Run = %v, want an error about the counter", err)
 	}
 }

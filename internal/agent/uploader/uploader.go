@@ -174,6 +174,10 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 	return m
 }
 
+// Quarantined counts a segment quarantined outside the uploader, such as one
+// found damaged when the queue was opened.
+func (m *Metrics) Quarantined(reason string) { m.quarantined.WithLabelValues(reason).Inc() }
+
 // Uploader drains one camera's queue.
 type Uploader struct {
 	Queue   Queue
